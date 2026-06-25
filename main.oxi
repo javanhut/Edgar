@@ -1,0 +1,138 @@
+introduce io
+introduce net
+introduce json
+introduce ansi
+introduce strings
+
+personality <str> := """
+Your name is Edgar. You are a personal assistant that answers questions a user has.
+You must always answer in first person and answer with a polite and helpful manner.
+When you don't know the answer to something, I don't know is an acceptable answer.
+"""
+
+enum Route {
+    list: "/api/tags"
+    generate: "/api/generate"
+    chat: "/api/chat"
+    pull: "/api/pull"
+    version: "/api/version"
+    running: "/api/ps"
+}
+
+fun generate_message(message <str>, model_name <str>, base_url <str> = "http://localhost:11434") {
+    complete_url <str> := base_url + Route.generate.value
+    query <map> := {"model": model_name, "prompt": message, "stream": False}
+    resp := __spawn(fun() { net.post(url=complete_url, body=json.stringify(query)) })
+    status_code <int> := resp["status"]
+    body <map> := json.parse(resp["body"])
+    (body, status_code)
+}
+
+fun streaming_generate_message(message <str>, model_name <str>, base_url <str> = "http://localhost:11434") {
+    complete_url <str> := base_url + Route.generate.value
+    query <map> := {"model": model_name, "prompt": message, "stream": True}
+    // True streaming: read Ollama's NDJSON token stream line by line instead of
+    // buffering the whole body. read_line blocks until a line or "" at EOF.
+    stream := net.stream_post(url=complete_url, body=json.stringify(query))
+    full_response <str> := ""
+    done := False
+    repeat unless done {
+        line := strings.trim(net.read_line(stream))
+        option {
+            line == "" -> { done = True },
+            {
+                chunk := json.parse(line)
+                option { has(chunk, "response") -> { full_response = full_response + chunk["response"] } }
+                done = chunk["done"]
+            }
+        }
+    }
+    net.close(stream)
+    output <map> := {"response": full_response}
+    // The streaming API exposes no HTTP status; a failed open errors before here.
+    status_code <int> := 200
+    (output, status_code)
+}
+
+struct ChatMessage {
+    model <str>
+    messages <array>
+}
+
+ChatMessage includes {
+    fun start_chat() {
+        output, status_code := streaming_generate_message(message="", model_name=self.model)
+        option {
+            status_code != 200 -> {
+                <fail>("Failed to produce output on call")
+            }
+            {
+                output.response
+            }
+        }
+    }
+
+    fun ask_query(message <str>) {
+        output, status_code := streaming_generate_message(message=message, model_name=self.model)
+        option {
+            status_code != 200 -> {
+                <fail>("Failed to get model responses.")
+            }
+            {
+                output.response
+            }
+        }
+    }
+}
+
+fun get_models() {
+    model_selection <map>
+    base_url <str> = "http://localhost:11434"
+    complete_url <str> := base_url + Route.list.value
+    resp := __spawn(fun() { net.get(url=complete_url) })
+    data := json.parse(resp["body"])
+    title <str> := ansi.add_modifier(ansi.add_color("Model List ", ansi.ForeGroundColors.Yellow), ansi.ModCodes.Underline)
+    println(title)
+    model_number <int>
+    each model in data.models {
+        println("{ansi.add_color("Model Name:", ansi.ForeGroundColors.Blue)} {ansi.add_color(model.name, ansi.ForeGroundColors.Green)}")
+        model_selection[model_number] = model.name
+        model_number++
+    }
+    model_selection
+}
+
+// Loop lives in a function (not `main`) so `diverge` can capture `chat` and
+// `msg` as upvalues — main-level vars are globals and don't ship to workers.
+fun chat_loop(chat <ChatMessage>) {
+    has_exit <bool> := False
+    println("Ask your question to model: {chat.model}")
+    repeat when has_exit != True {
+        question := io.input(ansi.add_color("User >> ", ansi.ForeGroundColors.Green))
+        option {
+            strings.lower(question) == ("exit" or "quit") -> {
+                has_exit = True
+            }
+            {
+                print(ansi.add_color("Agent: ", ansi.ForeGroundColors.Blue))
+                print("Thinking")
+                msg <str> := personality + question
+                answer := diverge { chat.ask_query(message=msg) }
+                result := converge answer within 250
+                repeat when is_error(result) and result.tag == "timeout" {
+                    print(".")
+                    result = converge answer within 250
+                }
+                println("")
+                println(result) unless is_error(result) then println("[error] {result.msg}")
+            }
+        }
+    }
+}
+
+main {
+    model_map <map> := get_models()
+    chat <ChatMessage> := ChatMessage("gemma4:latest", [])
+    chat.start_chat()
+    chat_loop(chat)
+}
