@@ -31,25 +31,28 @@ fun generate_message(message <str>, model_name <str>, base_url <str> = "http://l
 fun streaming_generate_message(message <str>, model_name <str>, base_url <str> = "http://localhost:11434") {
     complete_url <str> := base_url + Route.generate.value
     query <map> := {"model": model_name, "prompt": message, "stream": True}
-    // True streaming: read Ollama's NDJSON token stream line by line instead of
-    // buffering the whole body. read_line blocks until a line or "" at EOF.
     stream := net.stream_post(url=complete_url, body=json.stringify(query))
     full_response <str> := ""
     done := False
     repeat unless done {
         line := strings.trim(net.read_line(stream))
         option {
-            line == "" -> { done = True },
+            line == "" -> {
+                done = True
+            }
             {
                 chunk := json.parse(line)
-                option { has(chunk, "response") -> { full_response = full_response + chunk["response"] } }
+                option {
+                    has(chunk, "response") -> {
+                        full_response = full_response + chunk["response"]
+                    }
+                }
                 done = chunk["done"]
             }
         }
     }
     net.close(stream)
     output <map> := {"response": full_response}
-    // The streaming API exposes no HTTP status; a failed open errors before here.
     status_code <int> := 200
     (output, status_code)
 }
@@ -102,8 +105,6 @@ fun get_models() {
     model_selection
 }
 
-// Loop lives in a function (not `main`) so `diverge` can capture `chat` and
-// `msg` as upvalues — main-level vars are globals and don't ship to workers.
 fun chat_loop(chat <ChatMessage>) {
     has_exit <bool> := False
     println("Ask your question to model: {chat.model}")
@@ -117,7 +118,9 @@ fun chat_loop(chat <ChatMessage>) {
                 print(ansi.add_color("Agent: ", ansi.ForeGroundColors.Blue))
                 print("Thinking")
                 msg <str> := personality + question
-                answer := diverge { chat.ask_query(message=msg) }
+                answer := diverge {
+                    chat.ask_query(message=msg)
+                }
                 result := converge answer within 250
                 repeat when is_error(result) and result.tag == "timeout" {
                     print(".")
